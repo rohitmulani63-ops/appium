@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import {after, afterEach, before, beforeEach, describe, it} from 'node:test';
 
@@ -135,11 +136,21 @@ describe('app download and configuration', function () {
           server = httpServer;
         });
         after(async function () {
+          // ci-check only: leave one request half-sent, so a socket is still busy when the server closes
+          await new Promise<void>((r) => {
+            const socket = net.connect(port, TEST_HOST, () => {
+              socket.write('GET /FakeAndroidApp.apk HTTP/1.1\r\nHost: localhost\r\n');
+              setTimeout(r, 200);
+            });
+            socket.on('error', () => {});
+          });
+          const closeStarted = Date.now();
           await new Promise<void>((resolve, reject) => {
             server.close((err) => (err ? reject(err) : resolve()));
             // drop the sockets that are still open, so `close` does not wait for them
             server.closeAllConnections();
           });
+          console.log(`ci-check: server closed in ${Date.now() - closeStarted} ms`);
         });
 
         it('should download apk file with query string', async function () {
