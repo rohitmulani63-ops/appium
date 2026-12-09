@@ -147,8 +147,6 @@ describe('app download and configuration', function () {
           const closeStarted = Date.now();
           await new Promise<void>((resolve, reject) => {
             server.close((err) => (err ? reject(err) : resolve()));
-            // drop the sockets that are still open, so `close` does not wait for them
-            server.closeAllConnections();
           });
           console.log(`ci-check: server closed in ${Date.now() - closeStarted} ms`);
         });
