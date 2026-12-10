@@ -1,0 +1,44 @@
+name: args e2e check (temporary)
+on:
+  push:
+    branches:
+      - ci-check/args-e2e-status
+permissions:
+  contents: read
+jobs:
+  args-e2e:
+    name: args.e2e (${{ matrix.os }}, Node 24)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install and build (root prepare runs the build)
+        run: npm ci --foreground-scripts
+      - name: Run only args.e2e.spec (3 rounds)
+        working-directory: packages/appium
+        run: |
+          for i in 1 2 3; do
+            node --test --experimental-test-module-mocks --enable-source-maps --test-force-exit --test-concurrency=1 --test-timeout=200000 ./build/test/e2e/args.e2e.spec.js
+          done
+  lint-format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint:ci
+      - run: npm run format:check
