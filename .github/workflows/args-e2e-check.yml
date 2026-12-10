@@ -2,7 +2,7 @@ name: args e2e check (temporary)
 on:
   push:
     branches:
-      - ci-check/args-e2e-status
+      - ci-check/args-e2e-status-mustfail
 permissions:
   contents: read
 jobs:
@@ -23,22 +23,12 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Poll a path the server never serves (must-fail check)
+        run: |
+          sed -i 's#/status`;#/status-mustfail`;#' packages/appium/test/e2e/args.e2e.spec.ts
+          grep -n 'status-mustfail' packages/appium/test/e2e/args.e2e.spec.ts
       - name: Install and build (root prepare runs the build)
         run: npm ci --foreground-scripts
-      - name: Run only args.e2e.spec (3 rounds)
+      - name: Run only args.e2e.spec
         working-directory: packages/appium
-        run: |
-          for i in 1 2 3; do
-            node --test --experimental-test-module-mocks --enable-source-maps --test-force-exit --test-concurrency=1 --test-timeout=200000 ./build/test/e2e/args.e2e.spec.js
-          done
-  lint-format:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-node@v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run lint:ci
-      - run: npm run format:check
+        run: node --test --experimental-test-module-mocks --enable-source-maps --test-force-exit --test-concurrency=1 --test-timeout=200000 ./build/test/e2e/args.e2e.spec.js
