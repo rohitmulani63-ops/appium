@@ -1,0 +1,95 @@
+name: docutils scaffold spec check (temporary)
+on:
+  push:
+    branches:
+      - ci-check/docutils-scaffold-v5
+      - ci-check/docutils-scaffold-v5-mustfail
+permissions:
+  contents: read
+jobs:
+  docutils-unit:
+    name: docutils unit tests (${{ matrix.os }}, Node ${{ matrix.node }})
+    if: github.ref_name == 'ci-check/docutils-scaffold-v5'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install and build (root prepare runs the build)
+        run: npm ci --foreground-scripts
+      - name: Run the scaffold spec on its own
+        working-directory: packages/docutils
+        run: node --test --test-reporter=spec --enable-source-maps --test-timeout=50000 ./build/test/unit/scaffold.spec.js
+      - name: Run all docutils unit tests
+        working-directory: packages/docutils
+        run: npm run test:unit
+  lint-format:
+    name: lint + format + types + architecture on the PR head (without the temporary commit)
+    if: github.ref_name == 'ci-check/docutils-scaffold-v5'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Go back to the PR head commit
+        run: git checkout --detach HEAD~1 && git log --oneline -1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint:ci
+      - run: npm run format:check
+      - run: npm run test:types
+      - run: npm run arch:check
+  mustfail:
+    name: must fail - ${{ matrix.mutation }} (ubuntu, Node 24)
+    if: github.ref_name == 'ci-check/docutils-scaffold-v5-mustfail'
+    strategy:
+      fail-fast: false
+      matrix:
+        mutation: [without-the-fix, ignore-overwrite, ignore-dry-run, swallow-parse-error, plain-write-error, write-yaml-1.2, read-yaml-1.2, read-full-yaml-1.1, read-typed-keys]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Change one line in lib
+        env:
+          MUTATION: ${{ matrix.mutation }}
+        run: |
+          f=packages/docutils/lib/scaffold.ts
+          g=packages/docutils/lib/fs.ts
+          case "$MUTATION" in
+            without-the-fix) perl -0pi -e 's/writeFileString\(dest, serialize\(finalDestContent\)\)/writeFileString(dest, finalDestContent)/' "$f" ;;
+            ignore-overwrite) perl -0pi -e 's/if \(!isNew && !overwrite\)/if (!isNew \&\& !overwrite \&\& !dest)/' "$f" ;;
+            ignore-dry-run) perl -0pi -e 's/if \(dryRun\)/if (dryRun \&\& overwrite)/' "$f" ;;
+            swallow-parse-error) perl -0pi -e 's/if \(err\.code !== NAME_ERR_ENOENT\)/if (err.code !== NAME_ERR_ENOENT \&\& !overwrite)/' "$f" ;;
+            plain-write-error) perl -0pi -e 's/throw new DocutilsError\(`Could not write/throw new (overwrite ? DocutilsError : Error)(`Could not write/' "$f" ;;
+            write-yaml-1.2) perl -0pi -e "s/, compat: 'yaml-1\.1'//" "$g" ;;
+            read-yaml-1.2) perl -0pi -e 's/customTags: \[YAML_1_1_BOOLEAN\]/customTags: [YAML_1_1_BOOLEAN].slice(1)/' "$g" ;;
+            read-full-yaml-1.1) perl -0pi -e "s/customTags: \[YAML_1_1_BOOLEAN\]/customTags: [YAML_1_1_BOOLEAN], version: '1.1'/" "$g" ;;
+            read-typed-keys) perl -0pi -e 's/, stringKeys: true//' "$g" ;;
+          esac
+          git diff
+          if git diff --quiet; then echo "mutation was not applied"; exit 2; fi
+      - name: Install and build (root prepare runs the build)
+        run: npm ci --foreground-scripts
+      - name: Run the scaffold spec (expected to fail)
+        working-directory: packages/docutils
+        run: node --test --test-reporter=spec --enable-source-maps --test-timeout=50000 ./build/test/unit/scaffold.spec.js
