@@ -1,0 +1,94 @@
+name: npm 11 vs npm 12 check (temporary)
+on:
+  push:
+    branches:
+      - ci-check/npm12-v1
+permissions:
+  contents: read
+jobs:
+  pr-spec:
+    name: npm-registry spec of the PR head with npm ${{ matrix.npm }}
+    strategy:
+      fail-fast: false
+      matrix:
+        npm: ['11', '12.2.3']
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install and build with the npm that comes with Node
+        run: npm ci --foreground-scripts
+      - name: Switch to npm ${{ matrix.npm }}
+        run: npm install --global npm@${{ matrix.npm }} && npm -v
+      - name: Show the JSON shapes of the two commands
+        run: |
+          cd "$RUNNER_TEMP"
+          echo '--- npm pack semver@7.6.0 --dry-run --json'
+          npm pack semver@7.6.0 --dry-run --json | head -c 400; echo
+          echo '--- npm view semver@7.6.0 version --json'
+          npm view semver@7.6.0 version --json; echo
+          echo '--- npm view semver dist-tags --json'
+          npm view semver dist-tags --json; echo
+          echo '--- npm view semver versions --json (first bytes)'
+          npm view semver versions --json | head -c 200; echo
+          echo '--- npm view semver@7.6.0 engines --json'
+          npm view semver@7.6.0 engines --json; echo
+          echo '--- which npm'
+          which -a npm
+      - name: Run the npm-registry spec of the PR
+        working-directory: packages/appium
+        run: node --test --experimental-test-module-mocks --test-concurrency=1 --enable-source-maps --test-timeout=20000 ./build/test/unit/utils/npm-registry.spec.js
+
+  master:
+    name: master NPM methods with npm ${{ matrix.npm }}
+    strategy:
+      fail-fast: false
+      matrix:
+        npm: ['11', '12.2.3']
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: appium/appium
+          ref: ff587ce4b131d0df4fd16520b3a50ba6326ce48a
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install and build with the npm that comes with Node
+        run: npm ci --foreground-scripts
+      - name: Switch to npm ${{ matrix.npm }}
+        run: npm install --global npm@${{ matrix.npm }} && npm -v
+      - name: Call the NPM methods of master against the public registry
+        working-directory: packages/appium
+        run: |
+          cat > master-check.mjs <<'EOF'
+          import {mkdtemp, writeFile} from 'node:fs/promises';
+          import {tmpdir} from 'node:os';
+          import path from 'node:path';
+          import {NPM} from './build/lib/utils/npm.js';
+
+          const cwd = await mkdtemp(path.join(tmpdir(), 'npm12-'));
+          await writeFile(path.join(cwd, 'package.json'), '{}');
+          const npm = new NPM();
+          const show = async (label, fn) => {
+            try {
+              console.log(`${label}: ${JSON.stringify(await fn())}`);
+            } catch (e) {
+              console.log(`${label}: threw ${e.message.split('\n')[0]}`);
+            }
+          };
+          await show('npm --version as called by NPM', async () => (await npm.exec('--version', [], {cwd})).stdout.trim());
+          await show('getLatestVersion(semver)', () => npm.getLatestVersion(cwd, 'semver'));
+          await show('getLatestSafeUpgradeVersion(semver, 7.0.0)', () => npm.getLatestSafeUpgradeVersion(cwd, 'semver', '7.0.0'));
+          await show('resolveRegistryPackage(semver@7.6.0)', () => npm.resolveRegistryPackage(cwd, 'semver@7.6.0', 'semver'));
+          EOF
+          node master-check.mjs
