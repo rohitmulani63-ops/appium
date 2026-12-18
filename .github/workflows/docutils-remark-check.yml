@@ -1,0 +1,139 @@
+name: docutils parseMkDocsYaml remark check (temporary)
+on:
+  push:
+    branches:
+      - ci-check/docutils-remark-v8
+permissions:
+  contents: read
+jobs:
+  remark:
+    name: parseMkDocsYaml results (${{ matrix.os }}, Node 24)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install and build (root prepare runs the build)
+        run: npm ci --foreground-scripts
+      - name: Check the four points of the review remark
+        working-directory: packages/docutils
+        run: |
+          cat > remark-check.mjs <<'EOF'
+          import assert from 'node:assert/strict';
+          import {mkdtemp, readFile, writeFile} from 'node:fs/promises';
+          import {createRequire} from 'node:module';
+          import {tmpdir} from 'node:os';
+          import path from 'node:path';
+          import * as YAML from 'yaml';
+          import {parseMkDocsYaml, stringifyYaml} from './build/lib/fs.js';
+          import {initMkDocs} from './build/lib/init.js';
+
+          const {version} = createRequire(import.meta.url)('yaml/package.json');
+          console.log(`yaml ${version}`);
+          assert.equal(version, '2.9.0');
+
+          let failed = 0;
+          const check = (name, fn) => {
+            try {
+              fn();
+              console.log(`PASS ${name}`);
+            } catch (e) {
+              failed++;
+              console.log(`FAIL ${name}\n${e.message}`);
+            }
+          };
+          const show = (label, value) => console.log(`${label}: ${JSON.stringify(value)}`);
+
+          // 1. an unresolved tag keeps its scalar without the tag
+          const tags = parseMkDocsYaml('a: !!python/name:x\nb: !ENV FOO\n');
+          show('1 parsed', tags);
+          check('1 !!python/name:x -> ""', () => assert.equal(tags.a, ''));
+          check('1 !ENV FOO -> "FOO"', () => assert.equal(tags.b, 'FOO'));
+          console.log(`1 written back:\n${stringifyYaml(tags)}`);
+
+          // 2. merge keys are read as a plain "<<" key and written back quoted
+          const merge = parseMkDocsYaml('x: &x {k: 1}\nb:\n  <<: *x\n');
+          show('2 parsed', merge);
+          const mergeOut = stringifyYaml(merge);
+          console.log(`2 written back:\n${mergeOut}`);
+          check('2 "<<" is a plain key', () => assert.deepEqual(Object.keys(merge.b), ['<<']));
+          check('2 written back as "<<": *a1', () => assert.ok(mergeOut.includes('"<<": *a1'), mergeOut));
+
+          // 3. scalars where the 1.2 core schema and PyYAML disagree
+          const nums = parseMkDocsYaml('e: 1e3\no: 0o17\nu: 1_000\n');
+          show('3 parsed', nums);
+          const numsOut = stringifyYaml(nums);
+          console.log(`3 written back:\n${numsOut}`);
+          check('3 1e3 -> number', () => assert.equal(nums.e, 1000));
+          check('3 0o17 -> number', () => assert.equal(nums.o, 15));
+          check('3 1_000 -> "1_000" in quotes', () => {
+            assert.equal(nums.u, '1_000');
+            assert.ok(numsOut.includes('u: "1_000"'), numsOut);
+          });
+
+          // 4. a complex key throws; plain YAML.parse (master) accepted it
+          const complex = '? [a, b]\n: 1\nsite_name: x\n';
+          check('4 control: plain YAML.parse accepts a complex key', () => {
+            const plain = YAML.parse(complex);
+            show('4 plain YAML.parse', plain);
+          });
+          check('4 parseMkDocsYaml throws on a complex key', () => {
+            assert.throws(() => parseMkDocsYaml(complex), (e) => {
+              console.log(`4 error: ${e.name} ${e.code}: ${e.message.split('\n')[0]}`);
+              return e.code === 'NON_STRING_KEY';
+            });
+          });
+
+          // 4b. what `init` does with such a mkdocs.yml, with and without overwrite
+          for (const overwrite of [false, true]) {
+            const cwd = await mkdtemp(path.join(tmpdir(), 'remark-'));
+            await writeFile(
+              path.join(cwd, 'package.json'),
+              JSON.stringify({name: 'demo', version: '1.0.0', description: 'Demo docs'}),
+            );
+            const dest = path.join(cwd, 'mkdocs.yml');
+            await writeFile(dest, complex);
+            let error;
+            try {
+              await initMkDocs({cwd, overwrite});
+            } catch (e) {
+              error = e;
+            }
+            const after = await readFile(dest, 'utf8');
+            console.log(`4b overwrite=${overwrite}: ${error ? `rejected (${error.name} ${error.code}: ${error.message.split('\n')[0]})` : 'resolved'}`);
+            check(`4b overwrite=${overwrite}: init stops with the complex-key error`, () => assert.equal(error?.code, 'NON_STRING_KEY'));
+            check(`4b overwrite=${overwrite}: mkdocs.yml unchanged`, () => assert.equal(after, complex));
+          }
+
+          // 4c. positive control: the same setup does write a valid mkdocs.yml
+          {
+            const cwd = await mkdtemp(path.join(tmpdir(), 'remark-'));
+            await writeFile(
+              path.join(cwd, 'package.json'),
+              JSON.stringify({name: 'demo', version: '1.0.0', description: 'Demo docs'}),
+            );
+            const dest = path.join(cwd, 'mkdocs.yml');
+            const valid = 'site_name: x\n';
+            await writeFile(dest, valid);
+            await initMkDocs({cwd, overwrite: true});
+            const after = await readFile(dest, 'utf8');
+            console.log(`4c written:\n${after}`);
+            check('4c control: init writes a valid mkdocs.yml', () => assert.notEqual(after, valid));
+          }
+
+          console.log(failed ? `${failed} check(s) differ` : 'all checks as stated');
+          process.exitCode = failed ? 1 : 0;
+          EOF
+          node remark-check.mjs
