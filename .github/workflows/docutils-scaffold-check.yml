@@ -1,0 +1,107 @@
+name: docutils scaffold spec check (temporary)
+on:
+  push:
+    branches:
+      - ci-check/docutils-jsdoc-v10
+permissions:
+  contents: read
+jobs:
+  docutils-unit:
+    name: docutils unit tests (${{ matrix.os }}, Node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install and build (root prepare runs the build)
+        run: npm ci --foreground-scripts
+      - name: Run all docutils unit tests
+        working-directory: packages/docutils
+        run: npm run test:unit
+      - name: Load the built package and its CLI
+        working-directory: packages/docutils
+        run: npm run test:smoke && node ./build/lib/cli/index.js --help
+      - name: Show what init --force writes for an existing mkdocs.yml
+        working-directory: packages/docutils
+        run: |
+          cat > lossy-check.mjs <<'EOF'
+          import assert from 'node:assert/strict';
+          import {mkdtemp, readFile, writeFile} from 'node:fs/promises';
+          import {createRequire} from 'node:module';
+          import {tmpdir} from 'node:os';
+          import path from 'node:path';
+          import {initMkDocs} from './build/lib/init.js';
+
+          const {version} = createRequire(import.meta.url)('yaml/package.json');
+          console.log(`yaml ${version}`);
+          assert.equal(version, '2.9.0');
+
+          const cwd = await mkdtemp(path.join(tmpdir(), 'lossy-'));
+          await writeFile(path.join(cwd, 'package.json'), JSON.stringify({name: 'demo', version: '1.0.0', description: 'Demo docs'}));
+          const dest = path.join(cwd, 'mkdocs.yml');
+          const before = [
+            '# a comment',
+            'copyright: !ENV [COPY, "none"]',
+            'markdown_extensions:',
+            '  - pymdownx.emoji:',
+            '      emoji_index: !!python/name:material.extensions.emoji.twemoji',
+            'extra:',
+            '  date: 2020-01-01',
+            '  number: 012',
+            '  base: &base {a: 1}',
+            '  merged:',
+            '    <<: *base',
+            '',
+          ].join('\n');
+          await writeFile(dest, before);
+          await initMkDocs({cwd, overwrite: true});
+          const after = await readFile(dest, 'utf8');
+          console.log(`--- before\n${before}\n--- after\n${after}`);
+          assert.ok(!after.includes('# a comment'), 'comment');
+          assert.ok(after.includes('copyright:\n  - COPY\n  - none\n'), '!ENV');
+          assert.ok(after.includes('emoji_index: ""\n'), '!!python/name');
+          assert.ok(after.includes('date: "2020-01-01"\n'), 'date');
+          assert.ok(after.includes('number: 12\n'), '012');
+          assert.ok(after.includes('"<<":'), 'merge key');
+          console.log('all as described');
+          EOF
+          node lossy-check.mjs
+  lint-format:
+    name: lint + format + types + architecture on the PR head (without the temporary commit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Go back to the PR head commit
+        run: git checkout --detach HEAD~1 && git log --oneline -1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint:ci
+      - run: npm run format:check
+      - run: npm run test:types
+      - run: npm run arch:check
+      - name: An object is a compile error for writeFileString()
+        run: |
+          echo "import {writeFileString} from './fs.js'; void writeFileString('a.yml', {a: 1});" > packages/docutils/lib/must-not-compile.ts
+          if npx --no-install tsc --noEmit -p packages/docutils > tsc.txt; then cat tsc.txt; echo "it compiled"; exit 1; fi
+          cat tsc.txt
+          grep -E 'must-not-compile\.ts.*TS2345' tsc.txt
