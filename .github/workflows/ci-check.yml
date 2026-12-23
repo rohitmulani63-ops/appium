@@ -1,0 +1,107 @@
+name: ci-check (fork only, temporary)
+
+on:
+  push:
+    branches: [ci-check/execute-driver-errors-2]
+
+permissions:
+  contents: read
+
+env:
+  CI: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --foreground-scripts
+      - run: npm run lint:ci
+      - run: npm run arch:check
+      - run: npm run format:check
+
+  # unit and e2e tests of the plugin with the change
+  with-change:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, node: 22}
+          - {os: ubuntu-24.04, node: 24}
+          - {os: ubuntu-24.04, node: 26}
+          - {os: windows-2025, node: 26}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - run: npm ci --foreground-scripts
+      - run: npm run test:unit
+        working-directory: packages/execute-driver-plugin
+      - run: npm run test:e2e
+        working-directory: packages/execute-driver-plugin
+
+  # the new e2e tests against the code from before the change:
+  # exactly the six named tests may fail
+  must-fail:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: put the old code back on the runner
+        run: |
+          git show 9a0997db6d03fbb6e0e1544cd03db677ba68033e:packages/execute-driver-plugin/lib/execute-child.ts \
+            > packages/execute-driver-plugin/lib/execute-child.ts
+          git diff --stat
+      - run: npm ci --foreground-scripts
+      - name: run the e2e tests and compare the failures
+        working-directory: packages/execute-driver-plugin
+        run: |
+          node --test --enable-source-maps --test-force-exit --test-concurrency=1 --test-timeout=60000 \
+            --test-reporter=tap "./build/test/e2e/**/*.spec.js" > "$RUNNER_TEMP/e2e.tap" || true
+          cat "$RUNNER_TEMP/e2e.tap"
+          node -e '
+            const lines = require("fs").readFileSync(process.env.RUNNER_TEMP + "/e2e.tap", "utf8").split("\n");
+            const names = (re) => lines.map((l) => re.exec(l)).filter(Boolean).map((m) => m[1]);
+            const suites = ["ExecuteDriverPlugin", "with --allow-insecure set"];
+            const failed = names(/^\s*not ok \d+ - (.*)$/)
+              // a parent suite, or the file itself, is also "not ok" when one of its tests fails
+              .filter((n) => !suites.includes(n) && !n.endsWith(".spec.js")).sort();
+            const passed = names(/^\s*ok \d+ - (.*)$/);
+            const expected = [
+              "should execute a script that ends with a line comment",
+              "should report what was thrown by the script: return Promise.reject()",
+              "should report what was thrown by the script: throw \x27no such item\x27",
+              "should report what was thrown by the script: throw null",
+              "should report what was thrown by the script: throw {message: \x27no such item\x27, stack: 1n}",
+              "should report what was thrown by the script: throw {code: 42}",
+            ].sort();
+            console.log("failed:", failed);
+            const same = JSON.stringify(failed) === JSON.stringify(expected);
+            const control = "should report what was thrown by the script: throw new Error(\x27no such item\x27)";
+            const ok = same && passed.includes(control) && passed.length > 15;
+            console.log("passed lines:", passed.length, ok ? "as expected" : "NOT as expected");
+            process.exit(ok ? 0 : 1);
+          '
