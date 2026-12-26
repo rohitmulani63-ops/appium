@@ -771,6 +771,42 @@ describe('protocol/route-handler', function () {
       );
     });
 
+    it('should respond with an error that the driver returned instead of proxying', async function () {
+      const {driver} = createMockDriver({
+        proxyActive: () => true,
+        canProxy: () => true,
+        executeCommand: async () =>
+          markResponseEnvelope({error: new errors.NoSuchDriverError('The session was deleted'), protocol: 'W3C'}),
+      });
+      const {app, routes} = createMockApp();
+      routeConfiguringFunction(driver)(app);
+
+      const resState = createMockRes();
+      routes.get('GET /session/:sessionId/title')!(
+        createMockReq({method: 'GET', originalUrl: '/session/sid-1/title', params: {sessionId: 'sid-1'}}),
+        resState.res,
+      );
+      await resState.done;
+
+      assert.equal(resState.statusCode, 404);
+      const {value} = resState.body as {value: {error: string; message: string}};
+      assert.equal(value.error, 'invalid session id');
+      assert.equal(value.message, 'The session was deleted');
+    });
+
+    it('should not respond twice if the driver returned an error after proxying', async function () {
+      const {driver} = createMockDriver({
+        proxyActive: () => true,
+        canProxy: () => true,
+        executeCommand: async () => markResponseEnvelope({error: new Error('too late'), protocol: 'W3C'}),
+      });
+      const {res} = createMockRes();
+      (res as {headersSent: boolean}).headersSent = true;
+
+      const req = createMockReq({params: {sessionId: 'sid-1'}});
+      assert.equal(await tryWdProxy(driver, req, res, {command: 'title'}, true, 'sid-1'), 'handled');
+    });
+
     it('should defer to plugin-override with proxy request context and skip local payload validation', async function () {
       let seenReq: Request | undefined;
       let nestedReq: Request | undefined;

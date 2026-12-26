@@ -2,6 +2,7 @@ import type {Core, Driver, DriverMethodDef} from '@appium/types';
 import type {Request, Response} from 'express';
 
 import {errors, isErrorType} from './errors.js';
+import {isProtocolResponseEnvelope} from './helpers.js';
 import {DELETE_SESSION_COMMAND} from './routes/index.js';
 import {getLogger, getSessionId} from './session.js';
 
@@ -84,8 +85,9 @@ async function doWdProxy(driver: Driver<any>, req: Request, res: Response): Prom
   if (!driver.canProxy(sessionId)) {
     throw new Error('Trying to proxy to a server but the driver is unable to proxy');
   }
+  let result: unknown;
   try {
-    await driver.executeCommand('proxyReqRes', req, res, sessionId);
+    result = await driver.executeCommand('proxyReqRes', req, res, sessionId);
   } catch (err) {
     if (isErrorType(err, errors.ProxyRequestError)) {
       throw err;
@@ -94,5 +96,10 @@ async function doWdProxy(driver: Driver<any>, req: Request, res: Response): Prom
       throw new Error(`Could not proxy. Proxy error: ${err.message}`, {cause: err});
     }
     throw new Error(`Could not proxy. Proxy error: ${String(err)}`, {cause: err});
+  }
+  // Appium's umbrella driver returns the error instead of throwing it, for example if the
+  // session was deleted while the command was waiting in the queue. Nobody has replied then.
+  if (isProtocolResponseEnvelope(result) && result.error && !res.headersSent) {
+    throw result.error;
   }
 }
