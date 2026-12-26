@@ -1,0 +1,157 @@
+name: ci-check (fork only, temporary)
+
+on:
+  push:
+    branches: [ci-check/control-1]
+
+permissions:
+  contents: read
+
+env:
+  CI: true
+  # master, the code from before the change
+  OLD_SHA: 8aa11abb2a73ce261b08dc334a17350aa4d37fad
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --foreground-scripts
+      - run: npm run lint:ci
+      - run: npm run arch:check
+      - run: npm run format:check
+
+  with-change:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, node: 22}
+          - {os: ubuntu-24.04, node: 24}
+          - {os: ubuntu-24.04, node: 26}
+          - {os: windows-2025, node: 26}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - run: npm ci --foreground-scripts
+      - run: npm run test:unit
+        working-directory: packages/docutils
+
+  # the new unit tests against the old code: exactly the named test may fail
+  must-fail:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: put the old code back on the runner
+        run: |
+          git show "$OLD_SHA:packages/docutils/lib/fs.ts" > packages/docutils/lib/fs.ts
+          git diff --stat
+      - run: npm ci --foreground-scripts
+      - name: run the unit tests and compare the failures
+        working-directory: packages/docutils
+        run: |
+          node --test --experimental-test-module-mocks --enable-source-maps --test-timeout=50000 \
+            --test-reporter=tap "./build/test/unit/**/*.spec.js" > "$RUNNER_TEMP/unit.tap" || true
+          cut -c1-300 "$RUNNER_TEMP/unit.tap"
+          node -e '
+            const lines = require("fs").readFileSync(process.env.RUNNER_TEMP + "/unit.tap", "utf8").split("\n");
+            const names = (re) => lines.map((l) => re.exec(l)).filter(Boolean).map((m) => m[1]);
+            const failed = names(/^\s*not ok \d+ - (.*)$/)
+              // the parent suite, or the file itself, is also "not ok" when one of its tests fails
+              .filter((n) => n !== "isMkDocsInstalled()" && !n.endsWith(".spec.js"));
+            const passed = names(/^\s*ok \d+ - (.*)$/);
+            const expected = ["should find MkDocs that is not in PATH but can be run by Python"];
+            console.log("failed:", failed, "passed lines:", passed.length);
+            const ok = JSON.stringify(failed) === JSON.stringify(expected)
+              && passed.includes("should not find MkDocs when Python cannot run it") && passed.length > 50;
+            console.log(ok ? "as expected" : "NOT as expected");
+            process.exit(ok ? 0 : 1);
+          '
+
+  # the real MkDocs, installed for the user with its scripts outside of PATH
+  real-mkdocs:
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [new, old]
+    name: real-mkdocs (${{ matrix.code }} code)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: put the old code back on the runner
+        if: matrix.code == 'old'
+        run: |
+          git show "$OLD_SHA:packages/docutils/lib/fs.ts" > packages/docutils/lib/fs.ts
+          git diff --stat
+      - run: npm ci --foreground-scripts
+      - name: install the requirements for the user, with the scripts outside of PATH
+        run: |
+          echo "PYTHONUSERBASE=$RUNNER_TEMP/userbase" >> "$GITHUB_ENV"
+          PYTHONUSERBASE="$RUNNER_TEMP/userbase" python3 -m pip install --user -r packages/docutils/requirements.txt
+      - name: what MkDocs does without a command
+        run: |
+          python3 -m pip list | grep -i -E '^(click|mkdocs) '
+          test -x "$RUNNER_TEMP/userbase/bin/mkdocs"
+          if command -v mkdocs; then echo "mkdocs is in PATH, this job proves nothing"; exit 1; fi
+          code=0; python3 -m mkdocs > /dev/null 2>&1 || code=$?
+          echo "python3 -m mkdocs: exit code $code"
+          test "$code" = 2
+          python3 -m mkdocs --version
+      - name: build a small site
+        env:
+          CODE: ${{ matrix.code }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/project/docs"
+          cd "$RUNNER_TEMP/project"
+          echo '{"name": "probe", "version": "1.0.0"}' > package.json
+          echo 'site_name: Probe' > mkdocs.yml
+          echo '# Hello' > docs/index.md
+          code=0
+          node "$GITHUB_WORKSPACE/packages/docutils/bin/appium-docs.js" build > out.txt 2>&1 || code=$?
+          cat out.txt
+          echo "appium-docs build: exit code $code"
+          if [ "$CODE" = new ]; then
+            test "$code" = 0
+            test -s site/index.html
+          else
+            test "$code" != 0
+            grep -F 'Could not find MkDocs executable' out.txt
+            test ! -e site/index.html
+          fi
