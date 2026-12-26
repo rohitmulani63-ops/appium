@@ -1,0 +1,140 @@
+name: ci-check (fork only, temporary)
+
+on:
+  push:
+    branches: [ci-check/proxy-errors-1]
+
+permissions:
+  contents: read
+
+env:
+  CI: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: take the probe away, it is not part of the change
+        run: git rm --quiet packages/appium/test/e2e/proxy-errors-probe.ts
+      - run: npm ci --foreground-scripts
+      - run: npm run lint:ci
+      - run: npm run arch:check
+      - run: npm run format:check
+
+  # tests of the packages with the change, then the probe through the real AppiumDriver
+  with-change:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, node: 22}
+          - {os: ubuntu-24.04, node: 24}
+          - {os: ubuntu-24.04, node: 26}
+          - {os: windows-2025, node: 26}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - run: npm ci --foreground-scripts
+      - run: npm run test:unit
+        working-directory: packages/base-driver
+      - run: npm run test:types
+        if: runner.os == 'Linux'
+        working-directory: packages/base-driver
+      - run: npm run test:unit
+        if: runner.os == 'Linux'
+        working-directory: packages/appium
+      - name: http-server end-to-end tests
+        if: runner.os == 'Linux'
+        working-directory: packages/http-server
+        run: npm run test:e2e
+      - name: navigation proxy end-to-end tests
+        working-directory: packages/appium
+        run: |
+          node --test --experimental-test-module-mocks --enable-source-maps --test-force-exit \
+            --test-timeout=200000 ./build/test/e2e/navigation-proxy.e2e.spec.js
+      - name: probe through the real AppiumDriver
+        working-directory: packages/appium
+        run: |
+          node --test --enable-source-maps --test-force-exit --test-timeout=60000 \
+            --test-reporter=spec ./build/test/e2e/proxy-errors-probe.js
+
+  # the same tests with the old proxy.ts: exactly the named tests must fail
+  must-fail:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: put the old code back on the runner
+        run: |
+          git show "001534cde3af60fb0828518d5ee7a3b7482b833c:packages/base-driver/lib/protocol/proxy.ts" \
+            > packages/base-driver/lib/protocol/proxy.ts
+          git diff --stat
+      - run: npm ci --foreground-scripts
+      - name: run both test files and compare the failures
+        run: |
+          (cd packages/base-driver && NODE_OPTIONS="--import=data:text/javascript,setInterval(()=>{},1000)" node --test --experimental-test-module-mocks --enable-source-maps \
+            --test-force-exit --test-timeout=20000 --test-reporter=tap \
+            ./build/test/unit/protocol/route-handler.spec.js) > "$RUNNER_TEMP/unit.tap" || true
+          (cd packages/appium && node --test --enable-source-maps --test-force-exit --test-timeout=60000 \
+            --test-reporter=tap ./build/test/e2e/proxy-errors-probe.js) > "$RUNNER_TEMP/probe.tap" || true
+          cut -c1-400 "$RUNNER_TEMP/probe.tap"
+          grep -E '^ *(not ok|ok|# (tests|pass|fail|cancelled))' "$RUNNER_TEMP/unit.tap" | cut -c1-300
+          node -e '
+            const fs = require("fs");
+            const read = (name) => fs.readFileSync(process.env.RUNNER_TEMP + "/" + name, "utf8").split("\n");
+            const names = (lines, re) => lines.map((l) => re.exec(l)).filter(Boolean).map((m) => m[1]);
+            const suites = [
+              "protocol/route-handler", "proxy dispatch and proxy-context",
+              "proxied commands that fail inside Appium",
+            ];
+            const check = (file, expected, control) => {
+              const lines = read(file);
+              const failed = names(lines, /^\s*not ok \d+ - (.*)$/)
+                .filter((n) => !suites.includes(n) && !n.endsWith(".js")).sort();
+              const passed = names(lines, /^\s*ok \d+ - (.*)$/);
+              const ok = JSON.stringify(failed) === JSON.stringify(expected.sort()) && passed.includes(control);
+              console.log(file, "failed:", failed, "passed lines:", passed.length, ok ? "as expected" : "NOT as expected");
+              return ok;
+            };
+            const unit = check(
+              "unit.tap",
+              ["should respond with an error that the driver returned instead of proxying"],
+              "should not respond twice if the driver returned an error after proxying",
+            );
+            const probe = check(
+              "probe.tap",
+              [
+                "queued command, session deleted meanwhile",
+                "unexpected shutdown while the command runs, then a late answer from behind the proxy",
+                "proxyReqRes throws before it has answered",
+                "proxyReqRes throws a ProxyRequestError before it has answered",
+              ],
+              "control: a proxied command is answered by the program behind the proxy",
+            );
+            process.exit(unit && probe ? 0 : 1);
+          '
